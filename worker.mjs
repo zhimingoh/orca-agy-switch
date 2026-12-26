@@ -1,3 +1,6 @@
+import { eligible, upstream, listen, fingerprint } from './sidrune.mjs';
+let stop;
+export async function deactivate() { await stop?.(); }
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -93,6 +96,46 @@ export default async function activate(orca) {
     return await orca.storage.get('relay') ?? { url: 'https://example.com/antigravity', model: defaultModel };
   }
 
+  let local, restore;
+  const enabled = async () => (await orca.storage.get('compat')) !== false;
+  const owns = (env, service) => Boolean(service && service.url === env.GOOGLE_GEMINI_BASE_URL &&
+    service.token === env.GEMINI_API_KEY);
+  const readEnv = async () => (await client.call('settings.get')).result.settings.agentDefaultEnv?.antigravity ?? {};
+  const set = async (name, value) => {
+    const agent = 'antigravity';
+    await client.call('settings.mutateAgentLaunch', value === undefined
+      ? {type:'environment-remove',agent,name} : {type:'environment-set',agent,name,value});
+  };
+  // Never leave an upstream key paired with a loopback or previous endpoint.
+  async function writeEnv(url, key) {
+    await set('GEMINI_API_KEY', undefined);
+    await set('GOOGLE_GEMINI_BASE_URL', url);
+    if (key !== undefined) {
+      if ((await readEnv()).GOOGLE_GEMINI_BASE_URL !== url) throw Error('启动地址已改变。');
+      await set('GEMINI_API_KEY', key);
+    }
+  }
+  async function route(saved, key, previous, useLocal, finish) {
+    const marker = await orca.storage.get('adapter');
+    const next = useLocal ? await listen(key) : null;
+    const old = local;
+    try {
+      if (next) await orca.storage.set('adapter', {url:next.url, hash:fingerprint(next.token)});
+      await writeEnv(next?.url ?? saved?.url, next?.token ?? key);
+      local = next;
+      const result = await finish();
+      restore = next ? () => writeEnv(upstream,key) : undefined;
+      old?.close();
+      return result;
+    } catch {
+      local = old;
+      next?.close();
+      if (marker) await orca.storage.set('adapter',marker);
+      await writeEnv(previous.GOOGLE_GEMINI_BASE_URL,previous.GEMINI_API_KEY);
+      throw Error('切换失败，已还原启动环境。');
+    }
+  }
+
   async function state() {
     const saved = await config();
     const key = await orca.secrets.get('api-key');
@@ -102,12 +145,12 @@ export default async function activate(orca) {
     const args = userArgs(launch);
     const dirs = [...args.matchAll(new RegExp(dirFlag.source, 'g'))];
     const ours = dirs.some(match => match[0].includes(profile));
-    const mode = key && ours && env.GEMINI_API_KEY === key && env.GOOGLE_GEMINI_BASE_URL === saved.url
+    const mode = key && ours && (owns(env,local) || (env.GEMINI_API_KEY === key && env.GOOGLE_GEMINI_BASE_URL === saved.url))
       ? 'relay'
       : !env.GEMINI_API_KEY && !env.GOOGLE_GEMINI_BASE_URL && dirs.length === 0 ? 'official' : 'custom';
     const labels = { relay: '中转站', official: '官方账号', custom: '其他配置' };
     await orca.host.call('statusBar.update', { id: 'mode', text: 'AGY · ' + labels[mode], tooltip: '新开的 AGY 会话使用：' + labels[mode] });
-    return { ...saved, hasKey: Boolean(key), mode, modeLabel: labels[mode] };
+    return { ...saved, compat:await enabled(), active:owns(env,local), hasKey: Boolean(key), mode, modeLabel: labels[mode] };
   }
 
   async function apply(mode) {
@@ -126,22 +169,15 @@ export default async function activate(orca) {
     const base = previousArgs.replace(dirFlag, '').trim();
     const nextArgs = mode === 'relay' ? [base, `--gemini_dir="${profile}"`].filter(Boolean).join(' ') : base;
     try {
-      for (const name of ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL']) {
-        await client.call('settings.mutateAgentLaunch', mode === 'relay'
-          ? { type: 'environment-set', agent: 'antigravity', name, value: name === 'GEMINI_API_KEY' ? key : saved.url }
-          : { type: 'environment-remove', agent: 'antigravity', name });
-      }
-      await client.call('settings.mutateAgentLaunch', { type: 'user-arguments', agent: 'antigravity', value: nextArgs });
-      const after = await state();
-      if (after.mode !== mode) throw new Error('配置读回校验失败。');
-      return after;
+      return await route(mode === 'relay' ? saved : null, key ?? undefined, previousEnv,
+        mode === 'relay' && eligible(saved.url,await enabled()), async () => {
+          await client.call('settings.mutateAgentLaunch', { type:'user-arguments', agent:'antigravity', value:nextArgs });
+          const after = await state();
+          if (after.mode !== mode) throw Error('配置读回校验失败。');
+          return after;
+        });
     } catch (error) {
-      for (const name of ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL']) {
-        await client.call('settings.mutateAgentLaunch', name in previousEnv
-          ? { type: 'environment-set', agent: 'antigravity', name, value: previousEnv[name] }
-          : { type: 'environment-remove', agent: 'antigravity', name });
-      }
-      await client.call('settings.mutateAgentLaunch', { type: 'user-arguments', agent: 'antigravity', value: previousArgs });
+      await client.call('settings.mutateAgentLaunch', { type:'user-arguments', agent:'antigravity', value:previousArgs });
       throw error;
     }
   }
@@ -150,12 +186,17 @@ export default async function activate(orca) {
   orca.panels.handle('connection.save', serial(async input => {
     const saved = checkedConfig(input ?? {});
     const key = String(input?.key ?? '').trim();
+    if (local && (saved.url !== upstream || (key && key !== await orca.secrets.get('api-key')))) {
+      if (owns(await readEnv(),local)) await restore();
+      local.close(); local = restore = undefined;
+    }
     if (key) {
       if (/[\r\n\0]/.test(key)) throw new Error('Key 不能包含换行。');
       await orca.secrets.set('api-key', key);
     }
     if (!key && !await orca.secrets.get('api-key')) throw new Error('首次保存请填写 API Key。');
     await orca.storage.set('relay', saved);
+    if (typeof input.compat === 'boolean') await orca.storage.set('compat',input.compat);
     return state();
   }));
   orca.panels.handle('connection.switch', serial(input => apply(input?.mode)));
@@ -164,21 +205,39 @@ export default async function activate(orca) {
     const key = await orca.secrets.get('api-key');
     if (!key) throw new Error('请先保存 API Key。');
     prepareProfile(saved.model);
+    const test = eligible(saved.url,await enabled()) ? await listen(key) : null;
     try {
       const result = await run(agyExecutable(), [
         '--gemini_dir=' + profile, '--model=' + saved.model, '--mode=plan',
         '--print-timeout=40s', '--print', 'Reply with exactly AGY_RELAY_OK. Do not use any tools.'
       ], {
-        env: { ...process.env, GEMINI_API_KEY: key, GOOGLE_GEMINI_BASE_URL: saved.url },
+        env: { ...process.env, GEMINI_API_KEY: test?.token ?? key, GOOGLE_GEMINI_BASE_URL: test?.url ?? saved.url },
         cwd: root, timeout: 50000, maxBuffer: 1024 * 1024, windowsHide: true
       });
       if (!result.stdout.trim().includes('AGY_RELAY_OK')) throw new Error('请求结束，但模型没有返回预期的测试文本。');
       return { ok: true, message: '中转连接成功，AGY 已返回 AGY_RELAY_OK。' };
-    } catch (error) {
-      const detail = String(error.stderr || error.message).split(key).join('[已隐藏]');
-      throw new Error('连接测试失败：' + detail.slice(0, 1600));
-    }
+    } catch {
+      throw Error('连接测试失败，请检查线路和模型设置。');
+    } finally { test?.close(); }
   }));
 
-  await state();
+  stop = serial(async () => {
+    if (!local) return;
+    try {
+      if (owns(await readEnv(),local)) {
+        await restore();
+      }
+    } finally { local.close(); local = null; }
+  });
+  const initial = await state();
+  const env = await readEnv();
+  const marker = await orca.storage.get('adapter');
+  const stale = marker && marker.url === env.GOOGLE_GEMINI_BASE_URL &&
+    marker.hash === fingerprint(env.GEMINI_API_KEY || '');
+  if (stale || (initial.mode === 'relay' && eligible(initial.url,initial.compat) &&
+      env.GOOGLE_GEMINI_BASE_URL === upstream && env.GEMINI_API_KEY === await orca.secrets.get('api-key'))) {
+    const key = await orca.secrets.get('api-key');
+    const useLocal = key && eligible(initial.url,initial.compat);
+    await route({url:upstream},initial.url === upstream ? key ?? undefined : undefined,env,useLocal,state);
+  }
 }
